@@ -1,0 +1,149 @@
+name: Seal build
+
+# highcharts-dist ships the prebuilt Highcharts release files and has no CI of
+# its own. This workflow packs the npm tarball from this tree and runs the
+# upstream highcharts/highcharts QUnit unit-test suite (samples/unit-tests,
+# run through upstream's own Playwright "qunit" project) against the built
+# files of this tree, copied into the upstream checkout's code/ folder in place
+# of a `gulp scripts` build.
+#
+# The minified X.js bundles are build outputs and no patch edits them: both
+# jobs first rebuild X.js from every patched X.src.js with upstream's minifier
+# (.github/seal/regenerate-minified.sh); all other files ship as released.
+
+on:
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'QUnit sample paths under samples/ (e.g. unit-tests/ast/ast), comma or space separated; empty runs the full suite'
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+jobs:
+  pack:
+    name: Pack npm tarball
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.7.0'
+
+      - name: Install npm 11.7.0 (the release packer)
+        run: npm install -g npm@11.7.0
+
+      - name: Regenerate minified bundles from the patched .src.js files
+        run: bash .github/seal/regenerate-minified.sh
+
+      - name: Pack
+        run: |
+          node -v
+          npm -v
+          mkdir -p dist-out
+          npm pack --pack-destination dist-out
+          ls -l dist-out
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: highcharts-npm
+          path: dist-out/highcharts-*.tgz
+          if-no-files-found: error
+
+  test:
+    name: QUnit unit tests (upstream highcharts v13.0.0 suite, ${{ matrix.label }})
+    # Playwright 1.60 (upstream's lockfile) has no Chromium build for the
+    # ubuntu-latest = 26.04 image; 24.04 was ubuntu-latest at release time.
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        # Upstream's harness serves X.src.js for every X.js request, so "src"
+        # is upstream's own setup; "min" puts every minified bundle (the
+        # regenerated ones included) in place of its .src.js so the same
+        # suite runs on the shipped code.
+        include:
+          - code: src
+            label: src bundles
+          - code: min
+            label: minified bundles
+    timeout-minutes: 45
+    env:
+      DISPLAY: ':99'
+      CI: 'true'
+    steps:
+      - name: Checkout this tree (built dist files)
+        uses: actions/checkout@v4
+        with:
+          path: dist
+
+      - name: Checkout upstream highcharts test suite at v13.0.0
+        uses: actions/checkout@v4
+        with:
+          repository: highcharts/highcharts
+          ref: v13.0.0
+          path: highcharts
+          fetch-depth: 1
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24.7.0'
+          cache: 'npm'
+          cache-dependency-path: highcharts/package-lock.json
+
+      - name: Install upstream dependencies
+        working-directory: highcharts
+        run: npm ci
+
+      - name: Cache Playwright browsers
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: ${{ runner.os }}-${{ runner.arch }}-playwright-${{ hashFiles('highcharts/package-lock.json') }}
+
+      - name: Install Playwright Chromium
+        working-directory: highcharts
+        run: npx playwright install --with-deps chromium
+
+      - name: Regenerate minified bundles from the patched .src.js files
+        run: bash dist/.github/seal/regenerate-minified.sh dist
+
+      - name: Use this tree's built files as the code under test
+        env:
+          CODE: ${{ matrix.code }}
+        run: |
+          rm -rf highcharts/code
+          mkdir -p highcharts/code
+          rsync -a --exclude .git --exclude .github --exclude samples --exclude ts dist/ highcharts/code/
+          if [ "$CODE" = min ]; then
+            (cd highcharts/code && find . -name '*.src.js' -not -path './es-modules/*' |
+              while read -r src; do cp "${src%.src.js}.js" "$src"; done)
+            echo "serving the minified bundles as .src.js"
+          fi
+          # Unit tests added to this tree (samples/) run alongside upstream's
+          if [ -d dist/samples ]; then cp -R dist/samples/. highcharts/samples/; fi
+          ls highcharts/code | head -50
+
+      - name: Generate JSON sources fixture
+        working-directory: highcharts
+        run: node -e "require('./tools/create-json-sources.js')()"
+
+      - name: Setup display
+        run: sudo Xvfb -ac :99 -screen 0 1280x1024x24 > /dev/null 2>&1 &
+
+      - name: Run QUnit Playwright tests
+        working-directory: highcharts
+        env:
+          TEST_FILTER: ${{ inputs.test-filter }}
+        run: |
+          if [ -n "$TEST_FILTER" ]; then
+            sel=$(echo "$TEST_FILTER" | tr ' ' ',' | sed 's/,,*/,/g; s/^,//; s/,$//')
+            case "$sel" in *,*) sel="{$sel}" ;; esac
+            export QUNIT_TEST_PATH="$sel"
+            echo "QUNIT_TEST_PATH=$QUNIT_TEST_PATH"
+          fi
+          npx playwright test --project=qunit --no-deps --reporter=list
